@@ -50,15 +50,22 @@ public class CmdEntryPoint extends ICmdEntryInterface.Stub {
     }
 
     CmdEntryPoint(String[] args) {
-        if (!start(args))
+        this(args, false);
+    }
+
+    private CmdEntryPoint(String[] args, boolean embedded) {
+        if (!start(args)) {
+            if (embedded)
+                throw new IllegalStateException("Could not start embedded X server");
             System.exit(1);
+        }
     }
 
     /** Start inside the host APK, using its real context for connection broadcasts. */
     public static CmdEntryPoint startEmbedded(Context context, String[] args) {
         ctx = context.getApplicationContext();
         System.loadLibrary("Xlorie");
-        return new CmdEntryPoint(args);
+        return new CmdEntryPoint(args, true);
     }
 
     // Called from native once OsVendorInit() resolves the "-tag" argument, if any.

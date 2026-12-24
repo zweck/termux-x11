@@ -167,7 +167,7 @@ public class KeyInterceptor extends AccessibilityService {
             KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
             boolean locked = km != null && km.isKeyguardLocked();
             boolean wanted = DockedInput.captureWanted(!a.isFinishing() && !a.isDestroyed(), a.isStartedForInput(),
-                    displayId, a.getLorieView().connected(), locked, SamsungDexUtils.checkDeXEnabled(a));
+                    displayId, a.getLorieView().connected(), locked, SamsungDexUtils.deferToAndroid(a));
             return wanted ? displayId : Display.INVALID_DISPLAY;
         } catch (Throwable t) {
             android.util.Log.w(TAG, "input: docked check failed, leaving input to Android: " + t);

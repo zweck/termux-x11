@@ -917,6 +917,7 @@ public class LorieView extends FrameLayout implements InputStub {
     public void connect(int fd) { windowChangeGate.reset(); connect(mNativeContext, fd); }
     @FastNative private static native void connect(long ptr, int fd);
 
+    public boolean hasLiveSurface() { return pictureView.getHolder().getSurface().isValid(); }
     public boolean connected() { return connected(mNativeContext); }
     @CriticalNative private static native boolean connected(long ptr);
 

@@ -42,14 +42,23 @@ public class SamsungDexUtils {
         }
     }
 
-    @SuppressWarnings("JavaReflectionMemberAccess")
     public static boolean checkDeXEnabled(Context ctx) {
+        return desktopMode(ctx, false);
+    }
+
+    // A failed One UI query must never give the accessibility service the phone's pointer.
+    public static boolean deferToAndroid(Context ctx) {
+        return desktopMode(ctx, "samsung".equalsIgnoreCase(android.os.Build.MANUFACTURER));
+    }
+
+    @SuppressWarnings("JavaReflectionMemberAccess")
+    private static boolean desktopMode(Context ctx, boolean unknown) {
         Configuration config = ctx.getResources().getConfiguration();
         try {
             Class<?> c = config.getClass();
             return c.getField("SEM_DESKTOP_MODE_ENABLED").getInt(c)
                     == c.getField("semDesktopModeEnabled").getInt(config);
         } catch (NoSuchFieldException | IllegalArgumentException | IllegalAccessException ignored) {}
-        return false;
+        return unknown;
     }
 }
