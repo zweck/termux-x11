@@ -161,6 +161,10 @@ public class MainActivity extends AppCompatActivity {
     private static final Map<String, WeakReference<MainActivity>> instances = new HashMap<>();
     private String tag = "";
     private boolean redirected;
+    private boolean superseded;
+    private static int lastNotifiedDisplayId = -1;
+    public static volatile java.util.function.IntConsumer displayChangeListener;
+    private final Runnable preferencesChangedRunnable = this::onPreferencesChangedCallback;
 
     /** Redirects a tagged intent that landed on plain MainActivity to MainActivityTagged. Returns the parsed tag, or null if it relaunched. */
     private String relaunchAsTaggedIfNeeded(Intent intent, boolean finishSelf) {
@@ -330,7 +334,17 @@ public class MainActivity extends AppCompatActivity {
         }
         tag = parsedTag;
 
+        MainActivity previous = getInstance(tag);
+        IBinder carriedService = null;
+        if (previous != null && previous != this) {
+            if (previous.service != null && previous.service.asBinder().isBinderAlive())
+                carriedService = previous.service.asBinder();
+            previous.supersedeForReplacement();
+        }
         instances.put(tag, new WeakReference<>(this));
+        if (tag.isEmpty() && lastNotifiedDisplayId == -1) {
+            lastNotifiedDisplayId = currentDisplayId();
+        }
 
         prefs = app.getPrefs(this);
         int modeValue = Integer.parseInt(prefs.touchMode.get()) - 1;
@@ -423,6 +437,8 @@ public class MainActivity extends AppCompatActivity {
         imeHeightProvider = ImeHeightProvider.assistActivity(this);
 
         IBinder pendingConnection = app.pendingConnections.remove(tag);
+        if (pendingConnection == null)
+            pendingConnection = carriedService;
         if (pendingConnection != null)
             connectToService(pendingConnection);
 
@@ -470,6 +486,55 @@ public class MainActivity extends AppCompatActivity {
         relaunchAsTaggedIfNeeded(intent, false);
     }
 
+    private int currentDisplayId() {
+        try {
+            Display display = getDisplay();
+            return display != null ? display.getDisplayId() : Display.DEFAULT_DISPLAY;
+        } catch (Throwable ignored) {
+            return Display.DEFAULT_DISPLAY;
+        }
+    }
+
+    private void notifyDisplayChangeIfNeeded() {
+        if (superseded || redirected || !tag.isEmpty())
+            return;
+        int current = currentDisplayId();
+        if (lastNotifiedDisplayId == -1) {
+            lastNotifiedDisplayId = current;
+            return;
+        }
+        if (current != lastNotifiedDisplayId) {
+            lastNotifiedDisplayId = current;
+            java.util.function.IntConsumer listener = displayChangeListener;
+            if (listener != null)
+                listener.accept(current);
+        }
+    }
+
+    private void supersedeForReplacement() {
+        if (superseded)
+            return;
+        superseded = true;
+        service = null;
+        startedForInput = false;
+        resumedForInput = false;
+        windowFocusedForInput = false;
+        surfaceInputActive = false;
+        handler.removeCallbacks(connectRetry);
+        handler.removeCallbacks(serverWatchdog);
+        handler.removeCallbacks(screenIdleTimeoutCheck);
+        handler.removeCallbacks(preferencesChangedRunnable);
+        View stalled = findViewById(R.id.no_server_signal);
+        if (stalled != null)
+            stalled.setVisibility(View.GONE);
+        if (!isFinishing() && !isDestroyed()) {
+            if (SDK_INT >= VERSION_CODES.LOLLIPOP)
+                finishAndRemoveTask();
+            else
+                finish();
+        }
+    }
+
     @Override
     protected void onDestroy() {
         startedForInput = false;
@@ -477,8 +542,14 @@ public class MainActivity extends AppCompatActivity {
         windowFocusedForInput = false;
         surfaceInputActive = false;
         if (imeHeightProvider != null) imeHeightProvider.onDestroy();
+        handler.removeCallbacks(connectRetry);
         handler.removeCallbacks(screenIdleTimeoutCheck);
         handler.removeCallbacks(serverWatchdog);
+        handler.removeCallbacks(preferencesChangedRunnable);
+        if (!superseded && !redirected && app != null && getInstance(tag) == this
+                && service != null && service.asBinder().isBinderAlive()) {
+            app.pendingConnections.putIfAbsent(tag, service.asBinder());
+        }
         if (mInputHandler != null)
             mInputHandler.onDestroy();
         instances.values().removeIf(ref -> ref.get() == this);
@@ -895,6 +966,8 @@ public class MainActivity extends AppCompatActivity {
 
     /** The X server draws into the surface itself. */
     void windowChanged(Surface surface) {
+        if (superseded)
+            return;
         // The call waits for the server to take the surface, which a stalled one never does.
         surfacePending = serverStalled();
         if (service == null || surfacePending)
@@ -908,7 +981,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     void cursorWindowChanged(Surface surface) {
-        if (service == null || serverStalled())
+        if (superseded || service == null || serverStalled())
             return;
 
         try {
@@ -926,6 +999,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     boolean tryConnect() {
+        if (superseded)
+            return false;
         if (getLorieView().connected()) {
             handler.removeCallbacks(connectRetry);
             return false;
@@ -959,16 +1034,18 @@ public class MainActivity extends AppCompatActivity {
     }
 
     void scheduleConnect() {
+        if (superseded)
+            return;
         handler.removeCallbacks(connectRetry);
         handler.postDelayed(connectRetry, 250);
     }
 
     void onPreferencesChanged(String key) {
-        if ("additionalKbdVisible".equals(key))
+        if (superseded || "additionalKbdVisible".equals(key))
             return;
 
-        handler.removeCallbacks(this::onPreferencesChangedCallback);
-        handler.postDelayed(this::onPreferencesChangedCallback, 100);
+        handler.removeCallbacks(preferencesChangedRunnable);
+        handler.postDelayed(preferencesChangedRunnable, 100);
     }
 
     @SuppressLint("UnsafeIntentLaunch")
@@ -1018,7 +1095,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onResume() {
         super.onResume();
-        if (redirected)
+        if (redirected || superseded)
             return;
         resumedForInput = true;
         windowFocusLostForInput = false;
@@ -1027,6 +1104,7 @@ public class MainActivity extends AppCompatActivity {
 
         orientationListener.enable();
         setTerminalToolbarView();
+        notifyDisplayChangeIfNeeded();
         getLorieView().requestFocus();
         KeyInterceptor.recheck();
         Window w = getWindow();
@@ -1043,6 +1121,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void checkServerHeartbeat() {
+        if (superseded)
+            return;
         long now = SystemClock.uptimeMillis();
         // A late run means this thread was stalled, so queued heartbeats have not been read yet.
         if (now - lastServerWatchdogRun > SERVER_HEARTBEAT_TIMEOUT_MS / 2)
@@ -1253,7 +1333,10 @@ public class MainActivity extends AppCompatActivity {
         View button = findViewById(R.id.extra_keys_button);
         if (button == null)
             return;
-        boolean show = getLorieView().connected() && !isInPictureInPictureMode;
+        boolean onExternal = !onBuiltinDisplay() || SamsungDexUtils.checkDeXEnabled(this);
+        boolean show = getLorieView().connected()
+                && !isInPictureInPictureMode
+                && (!onExternal || extraKeysVisible);
         button.setVisibility(show ? View.VISIBLE : View.GONE);
         button.setAlpha(show ? 1.f : 0.f);
         ViewPager pager = getTerminalToolbarViewPager();
@@ -1353,6 +1436,7 @@ public class MainActivity extends AppCompatActivity {
         setTerminalToolbarView();
         // r7: a move between displays arrives here (configChanges covers it).
         applyPhoshdroidPadding();
+        notifyDisplayChangeIfNeeded();
         // r8: a move onto or off a monitor switches docked input capture.
         KeyInterceptor.recheck();
         handler.postDelayed(KeyInterceptor::recheck, 500);
@@ -1533,6 +1617,7 @@ public class MainActivity extends AppCompatActivity {
                 && getLorieView().getDisplay().getDisplayId() != Display.DEFAULT_DISPLAY;
         KeyboardCapture.apply(this, hasWindowFocus() && (onExternalDisplay || SamsungDexUtils.checkDeXEnabled(this)));
         applyPhoshdroidPadding();
+        layoutExtraKeysButton();
     }
 
     @Override
@@ -1687,7 +1772,11 @@ public class MainActivity extends AppCompatActivity {
 
     @SuppressWarnings("SameParameterValue")
     void clientConnectedStateChanged() {
+        if (superseded)
+            return;
         runOnUiThread(()-> {
+            if (superseded)
+                return;
             boolean connected = getLorieView().connected();
             lastServerHeartbeat = SystemClock.uptimeMillis();
             if (!connected)
@@ -1744,6 +1833,7 @@ public class MainActivity extends AppCompatActivity {
             textInput.setShowSoftInputOnFocus(!connected || showIMEWhileExternalConnected);
         if (connected && !showIMEWhileExternalConnected)
             getLorieView().setKeyboardVisible(false);
+        layoutExtraKeysButton();
         getLorieView().requestFocus();
     }
 
