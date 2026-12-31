@@ -565,6 +565,18 @@ static void lorieCollectDamage(void) {
     pvfb->state->drawRequested = TRUE;
 }
 
+// Only the X thread reads surface state. Keep startup and brief surface changes at
+// normal speed. A detached desktop still needs Present completions to make progress.
+static uint64_t lastVisibleUs;
+static bool slowFrames;
+
+static void lorieUpdateFramePacing(bool visible, uint64_t nowUs) {
+    if (visible)
+        lastVisibleUs = nowUs;
+    bool hidden = !visible && lastVisibleUs && nowUs - lastVisibleUs >= 1000000;
+    __atomic_store_n(&slowFrames, hidden, __ATOMIC_RELAXED);
+}
+
 static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
     LoriePixmapPriv* priv;
     PixmapPtr root = pScreenPtr && pScreenPtr->root ? pScreenPtr->GetWindowPixmap(pScreenPtr->root) : NULL;
@@ -575,7 +587,9 @@ static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
 
     pvfb->state->waitForNextFrame = false;
 
-    if (!lorieConnectionAlive(conn_fd) || !pvfb->state->surfaceAvailable)
+    bool visible = lorieConnectionAlive(conn_fd) && pvfb->state->surfaceAvailable;
+    lorieUpdateFramePacing(visible, GetTimeInMicros());
+    if (!visible)
         return TRUE;
 
     priv = root ? exaGetPixmapDriverPrivate(root) : NULL;
@@ -787,7 +801,10 @@ static void lorieWorkingQueueCallback(int fd, int __unused ready, void __unused 
 }
 
 void lorieChoreographerFrameCallback(__unused long t, AChoreographer* d) {
-    AChoreographer_postFrameCallback(d, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, d);
+    if (__atomic_load_n(&slowFrames, __ATOMIC_RELAXED))
+        AChoreographer_postFrameCallbackDelayed(d, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, d, 60);
+    else
+        AChoreographer_postFrameCallback(d, (AChoreographer_frameCallback) lorieChoreographerFrameCallback, d);
     if (pScreenPtr) {
         QueueWorkProc(lorieRedraw, NULL, NULL);
         lorieWakeServer();
@@ -796,6 +813,8 @@ void lorieChoreographerFrameCallback(__unused long t, AChoreographer* d) {
 
 static Bool lorieScreenInit(ScreenPtr pScreen, unused int argc, unused char **argv) {
     static int eventFd = -1;
+    lastVisibleUs = 0;
+    __atomic_store_n(&slowFrames, false, __ATOMIC_RELAXED);
     pScreenPtr = pScreen;
 
     if (eventFd == -1)

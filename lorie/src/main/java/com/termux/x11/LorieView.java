@@ -408,8 +408,10 @@ public class LorieView extends FrameLayout implements InputStub {
     private final HoleSurfaceView pictureView = new HoleSurfaceView(getContext());
     private final HoleSurfaceView cursorView = new HoleSurfaceView(getContext());
     private final int[] cursorState = new int[6];
+    private boolean cursorSurfaceReady;
     private final Choreographer.FrameCallback cursorPlacer = new Choreographer.FrameCallback() {
         @Override public void doFrame(long frameTimeNanos) {
+            if (!cursorSurfaceReady) return;
             placeCursor();
             Choreographer.getInstance().postFrameCallback(this);
         }
@@ -432,13 +434,18 @@ public class LorieView extends FrameLayout implements InputStub {
         }
     };
     private final SurfaceHolder.Callback mCursorSurfaceCallback = new SurfaceHolder.Callback() {
-        @Override public void surfaceCreated(@NonNull SurfaceHolder holder) {}
+        @Override public void surfaceCreated(@NonNull SurfaceHolder holder) {
+            if (cursorSurfaceReady) return;
+            cursorSurfaceReady = true;
+            Choreographer.getInstance().postFrameCallback(cursorPlacer);
+        }
 
         @Override public void surfaceChanged(@NonNull SurfaceHolder holder, int f, int width, int height) {
             activity.cursorWindowChanged(holder.getSurface());
         }
 
         @Override public void surfaceDestroyed(@NonNull SurfaceHolder holder) {
+            stopCursorFrames();
             activity.cursorWindowChanged(null);
         }
     };
@@ -468,16 +475,15 @@ public class LorieView extends FrameLayout implements InputStub {
         });
     }
 
-    @Override
-    protected void onAttachedToWindow() {
-        super.onAttachedToWindow();
-        Choreographer.getInstance().postFrameCallback(cursorPlacer);
+    private void stopCursorFrames() {
+        cursorSurfaceReady = false;
+        Choreographer.getInstance().removeFrameCallback(cursorPlacer);
     }
 
     @Override
     protected void onDetachedFromWindow() {
+        stopCursorFrames();
         super.onDetachedFromWindow();
-        Choreographer.getInstance().removeFrameCallback(cursorPlacer);
         nativeDestroy(mNativeContext);
         mNativeContext = 0;
     }
